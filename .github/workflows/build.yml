@@ -1,0 +1,39 @@
+name: Build PersonCutout exe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip pyinstaller -r requirements.txt
+
+      - name: Download segmentation model
+        run: Invoke-WebRequest -UseBasicParsing -Uri https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net_human_seg.onnx -OutFile models/u2net_human_seg.onnx
+
+      - name: Build exe
+        run: >
+          pyinstaller --noconfirm --onedir --console --name PersonCutout
+          --collect-all onnxruntime
+          --hidden-import watchdog.observers.read_directory_changes
+          --hidden-import watchdog.observers.winapi
+          person_cutout.py
+
+      - name: Smoke test
+        run: dist/PersonCutout/PersonCutout.exe --help
+
+      - name: Add models
+        run: Copy-Item -Recurse models dist/PersonCutout/models
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PersonCutout-windows
+          path: dist/PersonCutout
