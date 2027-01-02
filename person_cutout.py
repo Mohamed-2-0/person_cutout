@@ -51,6 +51,10 @@ FACE_CONF = 0.45
 FACE_MIN_SIDE = 0.008       # a face narrower than 0.8% of the image's longer side is ignored
 SQUARE_OUTPUT = "cards"     # white SQUARE canvas: "cards" = ID cards/badges/printed photos (found by face), "all" = every image, "off" = none
 MIN_MASK_FRACTION = 0.05    # the cut-out must cover at least 5% of the person box, otherwise the image is left untouched
+SHOULDER_CROP = True        # normal photos of people: keep only head + shoulders (ID cards / printed photos are NOT affected)
+SHOULDER_SIDE = 2.0         # half-width of the kept area = 2.0 x face width (around the face centre)
+SHOULDER_DOWN = 1.7         # kept below the chin = 1.7 x face height (neck + shoulders + a bit of chest)
+SHOULDER_FALLBACK = 0.32    # no face found (back view, mask...): keep the top 32% of the person box
 FACE_TILING = True          # big photo with tiny faces (small card in a wide shot): also search it tile by tile (slower)
 FACE_TILE = 800
 TMP_PREFIX = ".~cutout_"
@@ -371,10 +375,56 @@ def isolate_target(mask, target, people):
     return out
 
 
+def shoulder_clip(models, img, mask, target):
+    """Keep only head + shoulders of the chosen person (mask outside the region is erased)."""
+    W, H = img.size
+    tx1, ty1, tx2, ty2 = [float(v) for v in target[:4]]
+    bw, bh = tx2 - tx1, ty2 - ty1
+    pad = 0.05
+    cb = (int(max(0, tx1 - bw * pad)), int(max(0, ty1 - bh * pad)), int(min(W, tx2 + bw * pad)), int(min(H, ty2 + bh * pad)))
+    faces = []
+    try:
+        for f in models.detect_faces(img.crop(cb)):
+            fx, fy = (f[0] + f[2]) / 2 + cb[0], (f[1] + f[3]) / 2 + cb[1]
+            if tx1 <= fx <= tx2 and ty1 <= fy <= ty2:
+                faces.append((f[0] + cb[0], f[1] + cb[1], f[2] + cb[0], f[3] + cb[1], f[4]))
+    except Exception:
+        faces = []
+    if faces:
+        x1, y1, x2, y2, _ = max(faces, key=lambda f: (f[2] - f[0]) * (f[3] - f[1]))
+        fw, fh = x2 - x1, y2 - y1
+        cx = (x1 + x2) / 2
+        box = (cx - SHOULDER_SIDE * fw, y1 - 1.0 * fh, cx + SHOULDER_SIDE * fw, y2 + SHOULDER_DOWN * fh)
+    else:
+        box = (tx1, ty1, tx2, ty1 + SHOULDER_FALLBACK * bh)
+    region = (int(max(0, box[0])), int(max(0, box[1])), int(min(W, box[2])), int(min(H, box[3])))
+    if region[2] <= region[0] or region[3] <= region[1]:
+        return mask
+    out = Image.new("L", mask.size, 0)
+    out.paste(mask.crop(region), region[:2])
+    return out
+
+
 class Processor:
     def __init__(self, root, backup, db):
         self.root, self.backup, self.db = Path(root), Path(backup), db
         self.models = None
+
+    @staticmethod
+    def _inplace(out, path, ext, tmp):
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        import io
+        buf = io.BytesIO()
+        kw = {"quality": 95, "subsampling": 0} if ext in (".jpg", ".jpeg") else {"quality": 95} if ext == ".webp" else {}
+        out.save(buf, {".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}.get(ext, "PNG"), **kw)
+        with open(path, "r+b") as f:
+            f.seek(0)
+            f.write(buf.getvalue())
+            f.truncate()
 
     def process(self, path):
         if self.db.is_done(path):
@@ -421,6 +471,10 @@ class Processor:
             log.info("The model could not see the person; used the head fallback (GrabCut): %s", path)
             mask = gc
 
+        if SHOULDER_CROP and not from_face:
+            clipped = shoulder_clip(self.models, img, mask, target)
+            if int((np.asarray(clipped) > 20).sum()) > 0:
+                mask = clipped
         m = np.asarray(mask)
         ys, xs = np.where(m > 20)
         if len(xs) == 0:
@@ -454,14 +508,47 @@ class Processor:
             shutil.copy2(path, bpath)
 
         # 2) temp file in same folder, then atomic replace
+        def _save(target):
+            if ext in (".jpg", ".jpeg"):
+                out.save(target, "JPEG", quality=95, subsampling=0)
+            elif ext == ".webp":
+                out.save(target, "WEBP", quality=95)
+            else:
+                out.save(target, "PNG")
+
         tmp = str(Path(path).with_name(TMP_PREFIX + Path(path).name))
-        if ext in (".jpg", ".jpeg"):
-            out.save(tmp, "JPEG", quality=95, subsampling=0)
-        elif ext == ".webp":
-            out.save(tmp, "WEBP", quality=95)
-        else:
-            out.save(tmp, "PNG")
-        os.replace(tmp, path)
+        try:
+            _save(tmp)
+            os.replace(tmp, path)
+        except PermissionError:
+            # We may not delete/overwrite the original. Preferred fallback: keep the original next to the new image
+            # under a new name (name_.jpg) and give the edited image the original name.
+            done_kept = False
+            if os.path.exists(tmp):
+                p0 = Path(path)
+                kept = p0.with_name(p0.stem + "_" + p0.suffix)
+                n = 1
+                while kept.exists():
+                    kept = p0.with_name(f"{p0.stem}_{n}{p0.suffix}")
+                    n += 1
+                try:
+                    os.rename(path, kept)
+                    try:
+                        self.db.mark(str(kept), "original_kept")      # so it is never processed itself
+                        os.rename(tmp, path)
+                        done_kept = True
+                        log.warning("Cannot delete the original here -> it was renamed to '%s' and the edited image "
+                                    "took its name: %s", kept.name, path)
+                    except OSError:
+                        try:
+                            os.rename(kept, path)                     # put everything back
+                        except OSError:
+                            log.error("Could not put the original back! It is saved as %s", kept)
+                except OSError:
+                    pass
+            if not done_kept:
+                log.warning("Cannot rename/delete either - overwriting in place (needs only 'modify'): %s", path)
+                self._inplace(out, path, ext, tmp)
 
         self.db.mark(path, "done")
         log.info("DONE: %s", path)
@@ -727,6 +814,19 @@ def doctor(root, backup, load_models=True):
         os.mkdir(sub)
         with open(os.path.join(sub, "inner.tmp"), "wb") as f:
             f.write(b"x")
+        try:
+            p2 = probe + ".2"
+            with open(p2, "wb") as f:
+                f.write(b"y")
+            os.replace(p2, probe)
+            r.add("OK", "Can replace/delete files (images will be replaced safely).")
+        except OSError as e:
+            r.add("WARN", f"Cannot replace/delete files here ({explain(e)}). The program will overwrite images IN PLACE "
+                          "(works with 'modify' permission only; temporary files may need manual cleanup).")
+            try:
+                os.remove(p2)
+            except OSError:
+                pass
     except OSError as e:
         r.add("FAIL", f"Cannot WRITE in the watched folder: {explain(e)}")
         r.note("The program must replace images, so it needs permission to create/delete files here "
@@ -744,7 +844,8 @@ def doctor(root, backup, load_models=True):
     notif = bool(obs) and len(ph.seen) >= 2 and can_write
     if can_write:
         if notif:
-            r.add("OK", "Change notifications WORK (new files in sub-folders are reported instantly).")
+            r.add("OK", "Change notifications work for changes made from THIS PC. Files written by OTHER devices (the capture "
+                        "device) may still not be announced by the server, so a safety poll runs too.")
         elif obs and ph.seen:
             r.add("WARN", "Change notifications work only PARTLY (top folder yes, sub-folders no). Using polling as the main method.")
         elif obs:
@@ -956,8 +1057,9 @@ def run():
     ap.add_argument("--mode", choices=["auto", "events", "poll"], default="auto",
                     help="auto (default): instant notifications if the share supports them, else polling")
     ap.add_argument("--poll-interval", type=int, default=30, help="seconds between polls in polling mode (default 30)")
-    ap.add_argument("--safety-poll", type=int, default=900,
-                    help="in events mode also poll every N seconds to catch missed events; 0 = off (default 900)")
+    ap.add_argument("--safety-poll", type=int, default=60,
+                    help="in events mode also poll every N seconds to catch events the server never sent "
+                         "(a NAS often notifies only for changes made by THIS PC); 0 = off (default 60)")
     ap.add_argument("--full-rescan-hours", type=float, default=12, help="full re-walk of the tree every N hours; 0 = never")
     ap.add_argument("--initial-scan", action="store_true", help="ALSO process images that already exist (default: only new ones)")
     args = ap.parse_args()
@@ -1111,8 +1213,6 @@ def run():
         if not interval:
             return
         next_full = time.time() + args.full_rescan_hours * 3600 if args.full_rescan_hours else None
-        if mode == "events":
-            time.sleep(interval)
         while True:
             try:
                 full = bool(next_full and time.time() >= next_full)
