@@ -1040,7 +1040,9 @@ def load_settings():
 def save_settings(d):
     try:
         import json
-        (app_dir() / SETTINGS).write_text(json.dumps(d, indent=1), encoding="utf-8")
+        cur = load_settings()
+        cur.update(d)
+        (app_dir() / SETTINGS).write_text(json.dumps(cur, indent=1), encoding="utf-8")
     except Exception:
         pass
 
@@ -1072,7 +1074,8 @@ def ask_path(label, last, example):
 # ======================================================================
 #  MAIN
 # ======================================================================
-def run():
+def run(argv=None, stop=None):
+    stop = stop or threading.Event()
     ap = argparse.ArgumentParser(description="Cut out the main person from every NEW image in a folder tree.")
     ap.add_argument("root", nargs="?", help="the big folder to watch")
     ap.add_argument("--backup", help="where originals are saved before replacing (use a LOCAL disk)")
@@ -1087,7 +1090,7 @@ def run():
                          "(a NAS often notifies only for changes made by THIS PC); 0 = off (default 60)")
     ap.add_argument("--full-rescan-hours", type=float, default=12, help="full re-walk of the tree every N hours; 0 = never")
     ap.add_argument("--initial-scan", action="store_true", help="ALSO process images that already exist (default: only new ones)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(app_dir() / "cutout.log", encoding="utf-8")])
@@ -1173,8 +1176,11 @@ def run():
         tm.start()
 
     def worker():
-        while True:
-            p = q.get()
+        while not stop.is_set():
+            try:
+                p = q.get(timeout=1)
+            except queue.Empty:
+                continue
             try:
                 if not wait_until_stable(p):
                     raise TimeoutError("file kept changing or stayed locked for 5 minutes")
@@ -1238,7 +1244,7 @@ def run():
         if not interval:
             return
         next_full = time.time() + args.full_rescan_hours * 3600 if args.full_rescan_hours else None
-        while True:
+        while not stop.is_set():
             try:
                 full = bool(next_full and time.time() >= next_full)
                 if full:
@@ -1258,8 +1264,10 @@ def run():
 
     # ---- supervisor + heartbeat (main thread)
     last_beat, outage_since = time.time(), None
-    while True:
-        time.sleep(5)
+    while not stop.is_set():
+        stop.wait(5)
+        if stop.is_set():
+            break
         ok = True
         try:
             ok = os.path.isdir(root)
@@ -1295,11 +1303,242 @@ def run():
             cut = time.time() - 3600
             for k in [k for k, v in stats["ev_seen"].items() if v < cut]:
                 stats["ev_seen"].pop(k, None)
+    # stopped from the window
+    poll_wake.set()
+    o = obs_box["obs"]
+    if o is not None:
+        try:
+            o.stop()
+        except Exception:
+            pass
+    log.info("Stopped.")
+
+
+# ======================================================================
+#  SIMPLE WINDOW (used when the program is started without arguments)
+# ======================================================================
+def hide_own_console():
+    """When the exe was double-clicked, hide its black console window (the GUI has its own log box)."""
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        hwnd = k.GetConsoleWindow()
+        procs = (ctypes.c_uint * 4)()
+        if hwnd and k.GetConsoleProcessList(procs, 4) <= 1:      # only we use this console
+            ctypes.windll.user32.ShowWindow(hwnd, 0)
+    except Exception:
+        pass
+
+
+def gui():
+    global SHOULDER_CROP, SQUARE_OUTPUT
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+
+    os.environ["PC_NO_PAUSE"] = "1"
+    hide_own_console()
+    msgs = queue.Queue()
+
+    class QHandler(logging.Handler):
+        def emit(self, rec):
+            try:
+                msgs.put(self.format(rec))
+            except Exception:
+                pass
+
+    class Writer:
+        def write(self, t):
+            for line in str(t).splitlines():
+                if line.strip():
+                    msgs.put(line)
+            return len(t)
+
+        def flush(self):
+            pass
+
+        def isatty(self):
+            return False
+
+    rl = logging.getLogger()
+    rl.handlers.clear()
+    rl.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(message)s")
+    for h in (QHandler(), logging.FileHandler(app_dir() / "cutout.log", encoding="utf-8")):
+        h.setFormatter(fmt)
+        rl.addHandler(h)
+    sys.stdout = sys.stderr = Writer()
+
+    st = load_settings()
+    w = tk.Tk()
+    w.title("Person Cutout")
+    w.minsize(820, 620)
+    pad = {"padx": 8, "pady": 4}
+
+    v_root = tk.StringVar(value=st.get("root", ""))
+    v_bk = tk.StringVar(value=st.get("backup", ""))
+    v_int = tk.IntVar(value=int(st.get("interval", 15)))
+    v_shoulder = tk.BooleanVar(value=st.get("shoulder", True))
+    sq_names = {"ID cards / printed photos only": "cards", "Every image": "all", "None": "off"}
+    v_sq = tk.StringVar(value=next((k for k, v in sq_names.items() if v == st.get("square", "cards")), "ID cards / printed photos only"))
+    v_init = tk.BooleanVar(value=False)
+    v_full = tk.IntVar(value=int(st.get("full_hours", 12)))
+    v_thr = tk.IntVar(value=int(st.get("threads", 16)))
+    v_notif = tk.BooleanVar(value=st.get("notif", False))
+    v_status = tk.StringVar(value="Stopped")
+
+    f = ttk.Frame(w, padding=8)
+    f.pack(fill="x")
+    f.columnconfigure(1, weight=1)
+
+    def row_path(r, label, var):
+        ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", **pad)
+        ttk.Entry(f, textvariable=var).grid(row=r, column=1, sticky="ew", **pad)
+        ttk.Button(f, text="Browse...", command=lambda: var.set(filedialog.askdirectory(initialdir=var.get() or None) or var.get())
+                   ).grid(row=r, column=2, **pad)
+
+    row_path(0, "Folder to watch (new images only):", v_root)
+    row_path(1, "Backup folder (originals are copied here):", v_bk)
+    ttk.Label(f, text="Look for new images every (seconds):").grid(row=2, column=0, sticky="w", **pad)
+    ttk.Spinbox(f, from_=3, to=3600, textvariable=v_int, width=8).grid(row=2, column=1, sticky="w", **pad)
+
+    o = ttk.LabelFrame(w, text="Options", padding=8)
+    o.pack(fill="x", padx=8, pady=4)
+    ttk.Checkbutton(o, text="Normal photos of people: keep only head and shoulders", variable=v_shoulder).grid(row=0, column=0, columnspan=3, sticky="w")
+    ttk.Label(o, text="White SQUARE background for:").grid(row=1, column=0, sticky="w", pady=4)
+    ttk.Combobox(o, textvariable=v_sq, values=list(sq_names), state="readonly", width=32).grid(row=1, column=1, sticky="w", padx=8)
+    ttk.Label(o, text="Folders listed in parallel:").grid(row=2, column=0, sticky="w", pady=4)
+    ttk.Spinbox(o, from_=1, to=64, textvariable=v_thr, width=8).grid(row=2, column=1, sticky="w", padx=8)
+    ttk.Label(o, text="Full re-walk of the tree every (hours, 0 = never):").grid(row=3, column=0, sticky="w", pady=4)
+    ttk.Spinbox(o, from_=0, to=168, textvariable=v_full, width=8).grid(row=3, column=1, sticky="w", padx=8)
+    ttk.Checkbutton(o, text="Also use the server's change notifications (not recommended on a NAS)", variable=v_notif).grid(row=4, column=0, columnspan=3, sticky="w")
+    ttk.Checkbutton(o, text="ALSO process images that already exist (changes ALL old images - test on a small folder first!)",
+                    variable=v_init).grid(row=5, column=0, columnspan=3, sticky="w")
+
+    bar = ttk.Frame(w, padding=(8, 4))
+    bar.pack(fill="x")
+    b_start = ttk.Button(bar, text="Start")
+    b_stop = ttk.Button(bar, text="Stop", state="disabled")
+    b_check = ttk.Button(bar, text="Check only")
+    for b in (b_start, b_stop, b_check):
+        b.pack(side="left", padx=4)
+    ttk.Label(bar, textvariable=v_status, font=("Segoe UI", 10, "bold")).pack(side="right", padx=8)
+
+    box = ttk.Frame(w, padding=(8, 0, 8, 8))
+    box.pack(fill="both", expand=True)
+    txt = tk.Text(box, height=18, wrap="word", state="disabled", font=("Consolas", 9), background="#111", foreground="#ddd")
+    sb = ttk.Scrollbar(box, command=txt.yview)
+    txt.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    txt.pack(side="left", fill="both", expand=True)
+
+    state = {"thread": None, "stop": None}
+
+    def put(line):
+        txt.configure(state="normal")
+        txt.insert("end", line + "\n")
+        if int(txt.index("end-1c").split(".")[0]) > 3000:
+            txt.delete("1.0", "500.0")
+        txt.see("end")
+        txt.configure(state="disabled")
+
+    def pump():
+        try:
+            for _ in range(200):
+                put(msgs.get_nowait())
+        except queue.Empty:
+            pass
+        t = state["thread"]
+        if t is not None and not t.is_alive():
+            state["thread"] = None
+            b_start.configure(state="normal")
+            b_check.configure(state="normal")
+            b_stop.configure(state="disabled")
+            v_status.set("Stopped")
+        w.after(200, pump)
+
+    def build_argv(check):
+        root, bk = clean_path(v_root.get()), clean_path(v_bk.get())
+        if not root or not bk:
+            messagebox.showwarning("Person Cutout", "Please choose both the folder to watch and the backup folder.")
+            return None
+        try:
+            iv, th, fh = int(v_int.get()), int(v_thr.get()), int(v_full.get())
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("Person Cutout", "The numbers must be whole numbers.")
+            return None
+        if v_init.get() and not check and not messagebox.askyesno(
+                "Person Cutout", "This will CHANGE EVERY existing image in the watched folder (originals go to the backup).\n\nContinue?"):
+            return None
+        global SHOULDER_CROP, SQUARE_OUTPUT
+        SHOULDER_CROP, SQUARE_OUTPUT = bool(v_shoulder.get()), sq_names[v_sq.get()]
+        save_settings({"root": root, "backup": bk, "interval": iv, "shoulder": bool(v_shoulder.get()), "square": SQUARE_OUTPUT,
+                       "full_hours": fh, "threads": th, "notif": bool(v_notif.get())})
+        a = [root, "--backup", bk, "--poll-interval", str(iv), "--threads", str(th), "--full-rescan-hours", str(fh),
+             "--mode", "auto" if v_notif.get() else "poll"]
+        if v_init.get() and not check:
+            a.append("--initial-scan")
+        if check:
+            a.append("--check")
+        return a
+
+    def launch(check):
+        argv = build_argv(check)
+        if argv is None:
+            return
+        stop = threading.Event()
+        state["stop"] = stop
+
+        def target():
+            try:
+                run(argv, stop)
+            except Fatal as fx:
+                show_fatal(fx)
+            except BaseException as ex:
+                import traceback
+                print(block("PROGRAM CRASHED", [f"Cause: {explain(ex)}"]))
+                print(traceback.format_exc())
+
+        t = threading.Thread(target=target, daemon=True)
+        state["thread"] = t
+        b_start.configure(state="disabled")
+        b_check.configure(state="disabled")
+        b_stop.configure(state="normal" if not check else "disabled")
+        v_status.set("Checking..." if check else "Running - watching for new images")
+        t.start()
+
+    def do_stop():
+        if state["stop"] is not None:
+            state["stop"].set()
+            v_status.set("Stopping...")
+            b_stop.configure(state="disabled")
+
+    def on_close():
+        if state["thread"] is not None and not messagebox.askyesno("Person Cutout", "The program is running. Stop and close?"):
+            return
+        do_stop()
+        w.destroy()
+
+    b_start.configure(command=lambda: launch(False))
+    b_check.configure(command=lambda: launch(True))
+    b_stop.configure(command=do_stop)
+    w.protocol("WM_DELETE_WINDOW", on_close)
+    put("Choose the two folders, press Check only first (it tests permissions, the backup folder and the models), then Start.")
+    pump()
+    w.mainloop()
 
 
 def main():
     try:
-        run()
+        if len(sys.argv) == 1 and os.environ.get("PC_NOGUI") != "1":
+            try:
+                import tkinter  # noqa: F401
+            except Exception:
+                tkinter = None
+            if tkinter is not None:
+                gui()
+                return
+        argv = [a for a in sys.argv[1:] if a != "--nogui"]
+        run(argv)
         pause()
     except KeyboardInterrupt:
         print("\nStopped by you (Ctrl+C).")
