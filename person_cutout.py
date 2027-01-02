@@ -27,6 +27,7 @@ import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -737,7 +738,7 @@ class ProbeHandler(FileSystemEventHandler):
         self._hit(e.src_path)
 
 
-def doctor(root, backup, load_models=True):
+def doctor(root, backup, load_models=True, test_notify=True):
     """Checks everything that can go wrong. Returns (report, notifications_work, clock_offset_seconds)."""
     r = Report()
     r.add("INFO", f"Python {sys.version.split()[0]} on {sys.platform}; program folder: {app_dir()}")
@@ -791,6 +792,8 @@ def doctor(root, backup, load_models=True):
     obs = None
     notif_note = None
     try:
+        if not test_notify:
+            raise RuntimeError("skipped")
         obs = Observer()
         obs.schedule(ph, root, recursive=True)
         obs.start()
@@ -842,7 +845,9 @@ def doctor(root, backup, load_models=True):
         except Exception:
             pass
     notif = bool(obs) and len(ph.seen) >= 2 and can_write
-    if can_write:
+    if can_write and not test_notify:
+        r.add("OK", "Polling mode: change notifications are not used (nothing to test).")
+    elif can_write:
         if notif:
             r.add("OK", "Change notifications work for changes made from THIS PC. Files written by OTHER devices (the capture "
                         "device) may still not be announced by the server, so a safety poll runs too.")
@@ -950,52 +955,70 @@ class Poller:
     """Finds NEW images without notifications. Remembers every folder's modification time, so after the first
     full walk only folders that changed are listed (a leaf folder whose time did not change is skipped)."""
 
-    def __init__(self, root, backup, enqueue, db, t0, stats, margin=15):
+    def __init__(self, root, backup, enqueue, db, t0, stats, margin=15, threads=16):
+        self.threads = threads
         self.root, self.backup, self.enqueue, self.db, self.stats = root, backup, enqueue, db, stats
         self.t0 = t0 - margin          # files created before this moment are OLD and never touched
         self.mt, self.leaf, self.cycles = {}, set(), 0
 
+    def _list_one(self, d, full):
+        """List ONE folder (runs in a worker thread). Returns (subfolders_to_visit, new_images, has_subfolders, skipped)
+        or the OSError."""
+        try:
+            with os.scandir(d) as it:
+                entries = list(it)
+        except OSError as ex:
+            return ex
+        subs, files, has_sub, skipped = [], [], False, 0
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    has_sub = True
+                    p = e.path
+                    if is_excluded(p) or os.path.abspath(p) == self.backup or e.name.startswith(TMP_PREFIX):
+                        continue
+                    m = e.stat().st_mtime_ns
+                    if not full and p in self.leaf and self.mt.get(p) == m:
+                        skipped += 1
+                        continue
+                    subs.append((p, m))
+                elif is_image(e.path):
+                    st = e.stat()
+                    birth = getattr(st, "st_birthtime", None) or st.st_ctime
+                    if birth >= self.t0 and not self.db.is_done(e.path):
+                        files.append(e.path)
+            except OSError:
+                pass
+        return subs, files, has_sub, skipped
+
     def cycle(self, full=False):
+        """One pass. Folders of the same depth are listed IN PARALLEL (network latency dominates, so this is much faster)."""
         self.cycles += 1
         first = self.cycles == 1
         t = time.time()
-        stack, dirs, skipped, found = [self.root], 0, 0, 0
-        while stack:
-            d = stack.pop()
-            try:
-                with os.scandir(d) as it:
-                    entries = list(it)
-            except OSError as ex:
-                if d == self.root:
-                    raise
-                continue
-            has_sub = False
-            dirs += 1
-            if first and dirs % 2000 == 0:
-                log.info("First walk of the folder tree: %d folders listed so far (%.0f s)...", dirs, time.time() - t)
-            for e in entries:
-                try:
-                    if e.is_dir(follow_symlinks=False):
-                        has_sub = True
-                        p = e.path
-                        if is_excluded(p) or os.path.abspath(p) == self.backup or e.name.startswith(TMP_PREFIX):
-                            continue
-                        m = e.stat().st_mtime_ns
-                        if not full and p in self.leaf and self.mt.get(p) == m:
-                            skipped += 1
-                            continue
+        level, dirs, skipped, found = [self.root], 0, 0, 0
+        with ThreadPoolExecutor(max_workers=self.threads) as ex:
+            while level:
+                nxt = []
+                for d, res in zip(level, ex.map(lambda x: self._list_one(x, full), level)):
+                    if isinstance(res, OSError):
+                        if d == self.root:
+                            raise res
+                        continue
+                    subs, files, has_sub, sk = res
+                    dirs += 1
+                    skipped += sk
+                    if first and dirs % 2000 == 0:
+                        log.info("First walk of the folder tree: %d folders listed so far (%.0f s)...", dirs, time.time() - t)
+                    for p, m in subs:
                         self.mt[p] = m
-                        stack.append(p)
-                    elif is_image(e.path):
-                        st = e.stat()
-                        birth = getattr(st, "st_birthtime", None) or st.st_ctime
-                        if birth >= self.t0 and not self.db.is_done(e.path):
-                            found += 1
-                            self.enqueue(e.path, "poll")
-                except OSError:
-                    pass
-            if d != self.root:
-                (self.leaf.add if not has_sub else self.leaf.discard)(d)
+                        nxt.append(p)
+                    if d != self.root:
+                        (self.leaf.discard if has_sub else self.leaf.add)(d)
+                    for f in files:
+                        found += 1
+                        self.enqueue(f, "poll")
+                level = nxt
         self.stats["poll_cycles"] = self.cycles
         if first or found:
             log.info("Poll #%d: %d folders listed, %d skipped (unchanged), %d new image(s) found, %.1f s",
@@ -1054,9 +1077,11 @@ def run():
     ap.add_argument("root", nargs="?", help="the big folder to watch")
     ap.add_argument("--backup", help="where originals are saved before replacing (use a LOCAL disk)")
     ap.add_argument("--check", action="store_true", help="only run the diagnostics, write cutout_diagnostics.txt, and exit")
-    ap.add_argument("--mode", choices=["auto", "events", "poll"], default="auto",
-                    help="auto (default): instant notifications if the share supports them, else polling")
-    ap.add_argument("--poll-interval", type=int, default=30, help="seconds between polls in polling mode (default 30)")
+    ap.add_argument("--mode", choices=["auto", "events", "poll"], default="poll",
+                    help="poll (default): look for new images every --poll-interval seconds, no notifications used; "
+                         "events/auto: also use the server's change notifications")
+    ap.add_argument("--poll-interval", type=int, default=15, help="seconds between polls in polling mode (default 15)")
+    ap.add_argument("--threads", type=int, default=16, help="folders listed in parallel while polling (default 16)")
     ap.add_argument("--safety-poll", type=int, default=60,
                     help="in events mode also poll every N seconds to catch events the server never sent "
                          "(a NAS often notifies only for changes made by THIS PC); 0 = off (default 60)")
@@ -1081,7 +1106,7 @@ def run():
     if args.root and not clean_path(args.root):
         raise Fatal("empty folder", "No folder path was given.", "Type the folder to watch.")
 
-    report, notif, offset = doctor(root, backup)
+    report, notif, offset = doctor(root, backup, test_notify=(args.mode != "poll"))
     report.save()
     if report.fails:
         i = next(k for k, l in enumerate(report.lines) if l.startswith("[FAIL]"))
@@ -1104,7 +1129,7 @@ def run():
     elif mode == "events" and not notif:
         log.warning("You forced --mode events but the notification test FAILED: new images may never be detected.")
     log.info("Mode: %s", "instant notifications" + (f" + safety poll every {args.safety_poll}s" if args.safety_poll else "")
-             if mode == "events" else f"polling every {args.poll_interval}s (this share sends no notifications)")
+             if mode == "events" else f"polling every {args.poll_interval}s (only polling is used, no notifications)")
 
     db = DB(app_dir() / "cutout_state.sqlite")
     proc = Processor(root, backup, db)
@@ -1186,7 +1211,7 @@ def run():
         threading.Thread(target=lambda: (time.sleep(2), scan_recent(d, 0, enqueue, backup)), daemon=True).start()
 
     t0 = 0 if args.initial_scan else time.time() + offset
-    poller = Poller(root, backup, enqueue, db, t0, stats)
+    poller = Poller(root, backup, enqueue, db, t0, stats, threads=args.threads)
 
     # ---- notifications
     obs_box = {"obs": None}
