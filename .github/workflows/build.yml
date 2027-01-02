@@ -25,6 +25,7 @@ jobs:
           --collect-all onnxruntime
           --hidden-import watchdog.observers.read_directory_changes
           --hidden-import watchdog.observers.winapi
+          --hidden-import tkinter
           person_cutout.py
 
       - name: Smoke test
